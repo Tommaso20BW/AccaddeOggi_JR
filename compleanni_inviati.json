@@ -424,5 +424,15 @@
       "name": "Lionello Manfredonia",
       "age": 70
     }
+  ],
+  "2026-12-01": [
+    {
+      "name": "Salvatore Schillaci",
+      "age": 62
+    },
+    {
+      "name": "Savino Bellini",
+      "age": 113
+    }
   ]
 }
