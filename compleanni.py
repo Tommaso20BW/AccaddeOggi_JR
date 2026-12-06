@@ -96,9 +96,10 @@ SELECT DISTINCT ?player ?playerLabel ?birthDate ?deathDate WHERE {{
 
   # Passa se:
   # 1) è ancora alla Juventus (nessuna data di fine) e ha presenze note >=
-  #    soglia, oppure non ha presenze ma il rapporto ha una data di inizio
-  #    recente (nuova firma); questo blocca le vecchie voci Wikidata mai
-  #    chiuse del settore giovanile che non hanno né fine né presenze.
+  #    soglia, oppure il rapporto ha una data di inizio recente (nuova firma,
+  #    anche con poche presenze già registrate, es. 0 a inizio stagione);
+  #    questo blocca le vecchie voci Wikidata mai chiuse del settore
+  #    giovanile che non hanno né fine né presenze.
   # 2) è un ex con almeno SOGLIA_PRESENZE_EX presenze.
   FILTER(
     (
@@ -108,8 +109,7 @@ SELECT DISTINCT ?player ?playerLabel ?birthDate ?deathDate WHERE {{
         ( BOUND(?juveMatches) && ?juveMatches >= {SOGLIA_PRESENZE_EX} )
         ||
         (
-          !BOUND(?juveMatches)
-          && BOUND(?juveStart)
+          BOUND(?juveStart)
           && YEAR(?juveStart) >= {SOGLIA_ANNO_INIZIO}
         )
       )
@@ -171,6 +171,101 @@ WHERE {{
              wikibase:timePrecision ?birthPrecision.
 
   FILTER(?coachRank != wikibase:DeprecatedRank)
+  FILTER(?birthRank != wikibase:DeprecatedRank)
+  FILTER(?birthPrecision >= 11)
+  FILTER(MONTH(?birthDate) = {int(mese)})
+  FILTER(DAY(?birthDate)   = {int(giorno)})
+
+  SERVICE wikibase:label {{
+    bd:serviceParam wikibase:language "it,en".
+  }}
+}}
+ORDER BY ?birthDate ?playerLabel
+""".strip()
+
+
+PAGINA_PRESIDENTI = "Presidenti della Juventus Football Club"
+_RE_LINK = re.compile(r"\[\[([^\]|#]+)(?:\|([^\]]+))?\]\]")
+
+
+def estrai_presidenti(wikitesto):
+    """Titoli it.wikipedia dei presidenti dalla "Lista dei presidenti".
+
+    Si leggono le righe "*anni {{Bandiera|..}} [[Nome]]"; i comitati (righe
+    "::") non sono presidenti. Se il nome in una riga non è un link (es.
+    "Umberto Agnelli" già linkato più su) si usa il link visto altrove.
+    """
+    inizio = wikitesto.find("Lista dei presidenti")
+    fine = wikitesto.find("{{Div col end}}", inizio)
+    sezione = wikitesto[inizio:fine if fine > inizio else None] if inizio >= 0 else ""
+
+    link_per_nome = {}
+    for m in _RE_LINK.finditer(sezione):
+        titolo = m.group(1).strip()
+        link_per_nome.setdefault((m.group(2) or titolo).strip(), titolo)
+
+    titoli = []
+    for riga in sezione.split("\n"):
+        if not riga.startswith("*") or "carica vacante" in riga:
+            continue
+        testo = re.sub(r"\{\{[^}]*\}\}", "", riga[1:])
+        m = _RE_LINK.search(testo)
+        if m:
+            titolo = m.group(1).strip()
+        else:
+            nome = re.sub(r"^[\s\d\-–]+", "", testo).strip()
+            titolo = link_per_nome.get(nome, "")
+        if titolo and titolo not in titoli:
+            titoli.append(titolo)
+    return titoli
+
+
+def presidenti_da_wikipedia():
+    """Titoli delle voci dei presidenti; lista vuota se Wikipedia non risponde."""
+    parametri = urllib.parse.urlencode({"title": PAGINA_PRESIDENTI, "action": "raw"})
+    richiesta = urllib.request.Request(
+        f"{WIKIPEDIA_IT_BASE}/w/index.php?{parametri}",
+        headers={"User-Agent": WIKIDATA_USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(richiesta, timeout=WIKIPEDIA_TIMEOUT) as risposta:
+            return estrai_presidenti(risposta.read().decode("utf-8", errors="replace"))
+    except (OSError, TimeoutError) as exc:
+        print(f"Lista presidenti non disponibile: {exc}")
+        return []
+
+
+def _letterale_sparql(testo):
+    return '"' + testo.replace("\\", "\\\\").replace('"', '\\"') + '"@it'
+
+
+def costruisci_query_presidenti(giorno, mese, titoli):
+    """Presidenti Juventus nati nel giorno: voci it.wikipedia della lista
+    più chi ha P488 (presidente) sulla voce Wikidata della Juventus."""
+    valori = " ".join(_letterale_sparql(t) for t in titoli)
+    ramo_lista = f"""
+    {{
+      VALUES ?itTitle {{ {valori} }}
+      ?article schema:name ?itTitle;
+               schema:isPartOf <{WIKIPEDIA_IT_BASE}/>;
+               schema:about ?player.
+    }}
+    UNION""" if titoli else ""
+    return f"""
+SELECT DISTINCT ?player ?playerLabel ?birthDate ?deathDate WHERE {{
+  {{{ramo_lista}
+    {{ wd:{JUVENTUS_QID} p:P488 ?presStatement. ?presStatement ps:P488 ?player. }}
+  }}
+
+  ?player wdt:P31 wd:Q5;
+          p:P569 ?birthStatement.
+  OPTIONAL {{ ?player wdt:P570 ?deathDate. }}
+
+  ?birthStatement psv:P569 ?birthNode;
+                  wikibase:rank ?birthRank.
+  ?birthNode wikibase:timeValue ?birthDate;
+             wikibase:timePrecision ?birthPrecision.
+
   FILTER(?birthRank != wikibase:DeprecatedRank)
   FILTER(?birthPrecision >= 11)
   FILTER(MONTH(?birthDate) = {int(mese)})
@@ -514,8 +609,22 @@ def recupera_compleanni(oggi):
     # Chi è sia giocatore sia allenatore compare una sola volta.
     qid_presenti = {g["qid"] for g in giocatori}
     allenatori = [a for a in allenatori if a["qid"] not in qid_presenti]
+    qid_presenti |= {a["qid"] for a in allenatori}
 
-    return _ordina(giocatori + allenatori)
+    presidenti = []
+    try:
+        titoli = presidenti_da_wikipedia()
+        dati_presidenti = _esegui_sparql(
+            costruisci_query_presidenti(oggi.day, oggi.month, titoli)
+        )
+        for persona in interpreta_risposta_wikidata(dati_presidenti, oggi):
+            if persona["qid"] not in qid_presenti:
+                persona["role"] = "presidente"
+                presidenti.append(persona)
+    except RuntimeError as exc:                     # i presidenti non bloccano l'invio
+        print(f"Presidenti non disponibili: {exc}")
+
+    return _ordina(giocatori + allenatori + presidenti)
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +747,9 @@ def formatta_messaggio(giocatori, oggi):
         nome = html.escape(giocatore["name"])
         eta = giocatore["age"]
         emoji = "🕊️" if giocatore.get("deceased") else "🎉"
-        ruolo = " (allenatore)" if giocatore.get("role") == "allenatore" else ""
+        ruolo = {"allenatore": " (allenatore)", "presidente": " (presidente)"}.get(
+            giocatore.get("role"), ""
+        )
         righe.append(f"{emoji} <b>{nome}</b>{ruolo} — {eta} anni")
 
     return "\n".join(righe)
@@ -696,8 +807,8 @@ def main():
         return
 
     print(
-        "Cerco i compleanni della rosa attuale, degli ex Juventus "
-        "e degli allenatori rilevanti..."
+        "Cerco i compleanni della rosa attuale, degli ex Juventus, "
+        "degli allenatori rilevanti e dei presidenti..."
     )
 
     giocatori = recupera_compleanni(oggi)

@@ -99,9 +99,9 @@ class TestWikidata(unittest.TestCase):
         # Il ramo "attuale senza presenze" deve richiedere un ingaggio recente.
         self.assertIn(f"YEAR(?juveStart) >= {compleanni.SOGLIA_ANNO_INIZIO}", query)
 
-        # Il ramo rimane condizionale: !BOUND garantisce che si applichi solo
-        # quando le presenze sono assenti.
-        self.assertIn("!BOUND(?juveMatches)", query)
+        # Nuova firma: basta l'inizio recente, anche con presenze gia' scritte
+        # (es. Kolo Muani con P1350 = 0 a inizio ingaggio).
+        self.assertNotIn("!BOUND(?juveMatches)", query)
 
     def test_query_soglia_anno_usa_costante(self):
         """SOGLIA_ANNO_INIZIO è rispecchiata fedelmente nella query."""
@@ -417,3 +417,47 @@ class TestMain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WIKITESTO_PRESIDENTI = """==Lista dei presidenti==
+{{Div col}}
+*1897 {{Bandiera|ITA 1861-1946}} [[Eugenio Canfari]]
+*1915-1916 ''carica vacante''
+::Comitato: [[Gioacchino Armano]], [[Fernando Nizza]]
+*1923-1935 {{Bandiera|ITA 1861-1946}} [[Edoardo Agnelli (imprenditore 1892)|Edoardo Agnelli]]
+*1954-1956 ''carica vacante''
+::Comitato: [[Umberto Agnelli]] (commissario straordinario), Enrico Craveri
+*1956-1962 {{Bandiera|ITA}} Umberto Agnelli
+*2023- {{Bandiera|ITA}} [[Gianluca Ferrero]]
+{{Div col end}}
+==Titoli vinti==
+[[Altro Nome]]
+"""
+
+
+class TestPresidenti(unittest.TestCase):
+    def test_estrae_presidenti_senza_comitati(self):
+        self.assertEqual(
+            compleanni.estrai_presidenti(WIKITESTO_PRESIDENTI),
+            [
+                "Eugenio Canfari",
+                "Edoardo Agnelli (imprenditore 1892)",
+                "Umberto Agnelli",
+                "Gianluca Ferrero",
+            ],
+        )
+
+    def test_query_presidenti_usa_lista_e_p488(self):
+        query = compleanni.costruisci_query_presidenti(7, 12, ["Gianluca Ferrero"])
+        self.assertIn('"Gianluca Ferrero"@it', query)
+        self.assertIn("ps:P488 ?player", query)
+        self.assertIn("MONTH(?birthDate) = 12", query)
+        senza_lista = compleanni.costruisci_query_presidenti(7, 12, [])
+        self.assertNotIn("VALUES", senza_lista)
+
+    def test_messaggio_indica_presidente(self):
+        testo = compleanni.formatta_messaggio(
+            [{"name": "Gianluca Ferrero", "age": 63, "role": "presidente"}],
+            date(2026, 12, 7),
+        )
+        self.assertIn("<b>Gianluca Ferrero</b> (presidente) — 63 anni", testo)
